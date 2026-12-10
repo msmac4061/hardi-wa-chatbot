@@ -14,7 +14,7 @@ const PORT = process.env.PORT || 3000;
 
 const SHEET_API_URL = 'https://script.google.com/macros/s/AKfycbwkLzmEXD4fEVAH-LPbiEGUkGO6RfV2Wicl6lkRsTL7omksdYKDi6vgSlRBEgEL2U7y/exec';
 const PUBLIC_URL = process.env.RENDER_EXTERNAL_URL || 'https://hardi-wa-chatbot.onrender.com';
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
 
 let sock;
 let qrCodeData = '';
@@ -23,10 +23,10 @@ let botEnabled = true;
 let aiEnabled = true;
 let cachedGeneralRules = [];
 let cachedVipRules = [];
-let fallbackReplyText = '';
 let lastFetchTime = 0;
 let lastActivityTime = new Date().toISOString();
 let lastIncomingInfo = 'None yet';
+let lastDebugInfo = 'Ready';
 const userCooldown = new Map();
 const lidToPhoneMap = new Map();
 
@@ -76,11 +76,10 @@ function resolvePhoneFromMessage(msg) {
 
 async function getReplyRules(forceRefresh = false) {
   const now = Date.now();
-  if (!forceRefresh && (cachedGeneralRules.length > 0 || cachedVipRules.length > 0 || fallbackReplyText) && now - lastFetchTime < 20000) {
+  if (!forceRefresh && (cachedGeneralRules.length > 0 || cachedVipRules.length > 0) && now - lastFetchTime < 20000) {
     return {
       generalRules: cachedGeneralRules,
-      vipRules: cachedVipRules,
-      fallbackReply: fallbackReplyText
+      vipRules: cachedVipRules
     };
   }
   try {
@@ -88,26 +87,20 @@ async function getReplyRules(forceRefresh = false) {
     if (response.data && response.data.status === 'success') {
       const rawGeneral = response.data.generalRules || [];
       const parsedGeneral = [];
-      let foundFallback = '';
 
       for (const r of rawGeneral) {
         const kw = (r.keyword || '').toString().trim().toLowerCase();
         const rep = (r.reply || '').toString().trim();
         const mt = (r.matchType || 'contains').toString().trim().toLowerCase();
-        if (!rep) continue;
-
-        if (!kw || kw === '*' || kw === 'default' || kw === 'fallback' || mt === 'fallback' || mt === 'default') {
-          if (!foundFallback) foundFallback = rep;
-        } else {
+        if (kw && rep) {
           parsedGeneral.push({ keyword: kw, reply: rep, matchType: mt });
         }
       }
 
       cachedGeneralRules = parsedGeneral;
       cachedVipRules = response.data.vipRules || [];
-      fallbackReplyText = foundFallback;
       lastFetchTime = now;
-      console.log(`Synced Sheet -> General: ${cachedGeneralRules.length}, VIP: ${cachedVipRules.length}, Fallback: ${fallbackReplyText ? 'YES' : 'NO'}`);
+      console.log(`Synced Sheet -> General: ${cachedGeneralRules.length}, VIP: ${cachedVipRules.length}`);
     } else {
       console.log('Sheet API unexpected response:', JSON.stringify(response.data));
     }
@@ -116,21 +109,22 @@ async function getReplyRules(forceRefresh = false) {
   }
   return {
     generalRules: cachedGeneralRules,
-    vipRules: cachedVipRules,
-    fallbackReply: fallbackReplyText
+    vipRules: cachedVipRules
   };
 }
 
-// Gemini AI પાસેથી જવાબ મેળવવાનું ફંક્શન
 async function generateGeminiReply(userMessage) {
-  if (!GEMINI_API_KEY || !aiEnabled) return null;
+  if (!GEMINI_API_KEY || !aiEnabled) {
+    lastDebugInfo = 'AI disabled or GEMINI_API_KEY missing';
+    return null;
+  }
 
   const systemInstruction =
-    'You are a helpful WhatsApp assistant for Hardik Patel (AKSHAR JARI AND THREAD, Surat, Gujarat, website: aksahrjari.in). ' +
+    'You are a helpful WhatsApp assistant for Hardik Patel in Surat, Gujarat. ' +
     'Reply in the same language as the user (Gujarati, English, or Hindi; if written in Roman Gujarati/Gujlish, reply clearly in friendly Gujarati or Roman Gujarati). ' +
-    'Keep replies concise, polite, and WhatsApp-friendly (under 120 words). Do not make up exact daily rate/price figures if not provided.';
+    'Keep replies concise, polite, and WhatsApp-friendly (under 100 words).';
 
-  const modelsToTry = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+  const modelsToTry = ['gemini-3.5-flash-lite', 'gemini-3-flash', 'gemini-2.5-flash-lite'];
 
   for (const modelName of modelsToTry) {
     try {
@@ -157,10 +151,13 @@ async function generateGeminiReply(userMessage) {
 
       const candidateText = res.data?.candidates?.[0]?.content?.parts?.[0]?.text;
       if (candidateText && candidateText.trim()) {
+        lastDebugInfo = `AI OK (${modelName})`;
         return candidateText.trim();
       }
     } catch (err) {
-      console.error(`Gemini error (${modelName}):`, err.response?.data?.error?.message || err.message);
+      const errMsg = err.response?.data?.error?.message || err.message;
+      lastDebugInfo = `AI Err (${modelName}): ${errMsg}`;
+      console.error(`Gemini error (${modelName}):`, errMsg);
     }
   }
 
@@ -238,13 +235,12 @@ async function connectToWhatsApp() {
       const msg = m.messages[0];
       if (!msg.message) return;
 
-      const remoteJid = msg.key.remoteJid;
-      if (!remoteJid || remoteJid.endsWith('@g.us') || remoteJid === 'status@broadcast') {
+      if (msg.key.fromMe) {
         return;
       }
 
-      if (msg.key.fromMe) {
-        console.log('Ignored outgoing message (fromMe=true).');
+      const remoteJid = msg.key.remoteJid;
+      if (!remoteJid || remoteJid.endsWith('@g.us') || remoteJid === 'status@broadcast') {
         return;
       }
 
@@ -267,12 +263,12 @@ async function connectToWhatsApp() {
 
       const now = Date.now();
       const lastReply = userCooldown.get(remoteJid) || 0;
-      if (now - lastReply < 4000) {
+      if (now - lastReply < 3000) {
         console.log(`Cooldown active for ${remoteJid}`);
         return;
       }
 
-      const { generalRules, vipRules, fallbackReply } = await getReplyRules();
+      const { generalRules, vipRules } = await getReplyRules();
       let matchedReply = null;
       let matchedSource = '';
 
@@ -334,27 +330,23 @@ async function connectToWhatsApp() {
         }
       }
 
-      // 4. Fallback Reply (જો AI બંધ હોય અથવા error આવે ત્યારે)
-      if (!matchedReply && fallbackReply) {
-        matchedReply = fallbackReply;
-        matchedSource = 'Fallback(Default)';
-      }
-
       if (matchedReply) {
         userCooldown.set(remoteJid, now);
+        lastDebugInfo = `Replied via ${matchedSource}`;
         console.log(`Matched ${matchedSource} for ${remoteJid}. Sending reply...`);
 
         await sock.sendPresenceUpdate('composing', remoteJid);
-        const randomDelay = Math.floor(Math.random() * 1500) + 1200;
+        const randomDelay = Math.floor(Math.random() * 1200) + 1000;
         await sleep(randomDelay);
         await sock.sendPresenceUpdate('paused', remoteJid);
 
         await sock.sendMessage(remoteJid, { text: matchedReply }, { quoted: msg });
         console.log(`Successfully sent reply to ${remoteJid} via ${matchedSource}`);
       } else {
-        console.log(`No rule, AI, or fallback matched for text: "${cleanText}" from ${senderPhone}`);
+        console.log(`No rule or AI reply for text: "${cleanText}" from ${senderPhone}`);
       }
     } catch (err) {
+      lastDebugInfo = `Error: ${err.message}`;
       console.error('Error processing message:', err);
     }
   });
@@ -369,8 +361,8 @@ app.get('/api/status', (req, res) => {
     aiEnabled: Boolean(aiEnabled && GEMINI_API_KEY),
     generalRulesCount: cachedGeneralRules.length,
     vipRulesCount: cachedVipRules.length,
-    hasFallback: Boolean(fallbackReplyText),
     lastIncomingInfo,
+    lastDebugInfo,
     lastActivityTime,
     uptimeSeconds: Math.floor(process.uptime()),
     qrCodeData
@@ -488,6 +480,7 @@ app.get('/', (req, res) => {
           <div>Gemini AI: <span id="aiState">${aiActive ? 'ON (Connected)' : (GEMINI_API_KEY ? 'OFF' : 'No API Key')}</span></div>
           <div>Rules Loaded: <span id="rulesCount">General: ${cachedGeneralRules.length} | VIP: ${cachedVipRules.length}</span></div>
           <div>Last Msg: <span id="lastMsg">${lastIncomingInfo}</span></div>
+          <div>Debug Info: <span id="debugInfo">${lastDebugInfo}</span></div>
           <div>Uptime: <span id="uptime">${Math.floor(process.uptime())}s</span></div>
         </div>
 
@@ -519,6 +512,7 @@ app.get('/', (req, res) => {
             document.getElementById('aiState').textContent = data.aiEnabled ? 'ON (Connected)' : 'OFF / No Key';
             document.getElementById('rulesCount').textContent = 'General: ' + data.generalRulesCount + ' | VIP: ' + data.vipRulesCount;
             document.getElementById('lastMsg').textContent = data.lastIncomingInfo;
+            document.getElementById('debugInfo').textContent = data.lastDebugInfo;
             document.getElementById('uptime').textContent = data.uptimeSeconds + 's';
 
             const btn = document.getElementById('toggleBtn');
