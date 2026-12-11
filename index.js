@@ -27,6 +27,8 @@ let lastFetchTime = 0;
 let lastActivityTime = new Date().toISOString();
 let lastIncomingInfo = 'None yet';
 let lastDebugInfo = 'Ready';
+let isConnecting = false;
+let reconnectTimer = null;
 const userCooldown = new Map();
 const lidToPhoneMap = new Map();
 
@@ -166,190 +168,233 @@ async function generateGeminiReply(userMessage) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function scheduleReconnect(delayMs = 4000) {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectToWhatsApp();
+  }, delayMs);
+}
+
 async function connectToWhatsApp() {
-  const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
-  const { version } = await fetchLatestBaileysVersion();
+  if (isConnecting) return;
+  isConnecting = true;
 
-  sock = makeWASocket({
-    version,
-    logger: pino({ level: 'silent' }),
-    printQRInTerminal: false,
-    auth: state,
-    browser: ['HARDI Chatbot', 'Chrome', '1.0.0']
-  });
+  try {
+    const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
+    const { version } = await fetchLatestBaileysVersion();
 
-  sock.ev.on('creds.update', saveCreds);
-
-  sock.ev.on('contacts.upsert', (contacts) => {
-    for (const c of contacts) {
-      if (c.id && c.lid) recordJidMapping(c.id, c.lid);
-      if (c.id && c.phoneNumber) recordJidMapping(c.id, c.phoneNumber);
-    }
-  });
-
-  sock.ev.on('contacts.update', (updates) => {
-    for (const u of updates) {
-      if (u.id && u.lid) recordJidMapping(u.id, u.lid);
-      if (u.id && u.phoneNumber) recordJidMapping(u.id, u.phoneNumber);
-    }
-  });
-
-  sock.ev.on('connection.update', async (update) => {
-    const { connection, lastDisconnect, qr } = update;
-    lastActivityTime = new Date().toISOString();
-
-    if (qr) {
-      qrCodeData = await QRCode.toDataURL(qr);
-      connectionStatus = 'QR Ready - Scan with WhatsApp';
-      console.log('New QR Code generated.');
+    if (sock) {
+      try {
+        sock.ev.removeAllListeners('connection.update');
+        sock.ev.removeAllListeners('creds.update');
+        sock.ev.removeAllListeners('messages.upsert');
+        sock.ev.removeAllListeners('contacts.upsert');
+        sock.ev.removeAllListeners('contacts.update');
+        sock.end(new Error('Reconnecting socket'));
+      } catch (_) {}
     }
 
-    if (connection === 'close') {
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-      connectionStatus = 'Disconnected';
-      qrCodeData = '';
-      console.log(`Connection closed (code: ${statusCode}). Reconnecting:`, shouldReconnect);
-      if (shouldReconnect) {
-        setTimeout(connectToWhatsApp, 5000);
-      } else {
-        connectionStatus = 'Logged Out';
+    sock = makeWASocket({
+      version,
+      logger: pino({ level: 'silent' }),
+      printQRInTerminal: false,
+      auth: state,
+      browser: ['HARDI Chatbot', 'Chrome', '1.0.0'],
+      keepAliveIntervalMs: 25000,
+      defaultQueryTimeoutMs: 60000,
+      connectTimeoutMs: 60000,
+      retryRequestDelayMs: 500,
+      markOnlineOnConnect: false
+    });
+
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('contacts.upsert', (contacts) => {
+      for (const c of contacts) {
+        if (c.id && c.lid) recordJidMapping(c.id, c.lid);
+        if (c.id && c.phoneNumber) recordJidMapping(c.id, c.phoneNumber);
       }
-    } else if (connection === 'open') {
-      connectionStatus = 'Connected';
-      qrCodeData = '';
-      console.log('WhatsApp Bot Connected Successfully!');
-      await getReplyRules(true);
-    }
-  });
+    });
 
-  sock.ev.on('messages.upsert', async (m) => {
-    try {
+    sock.ev.on('contacts.update', (updates) => {
+      for (const u of updates) {
+        if (u.id && u.lid) recordJidMapping(u.id, u.lid);
+        if (u.id && u.phoneNumber) recordJidMapping(u.id, u.phoneNumber);
+      }
+    });
+
+    sock.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect, qr } = update;
       lastActivityTime = new Date().toISOString();
-      if (!botEnabled) {
-        console.log('Bot is OFF, skipping message.');
-        return;
+
+      if (qr) {
+        qrCodeData = await QRCode.toDataURL(qr);
+        connectionStatus = 'QR Ready - Scan with WhatsApp';
+        console.log('New QR Code generated.');
       }
 
-      if (!m.messages || m.messages.length === 0) return;
-      const msg = m.messages[0];
-      if (!msg.message) return;
+      if (connection === 'close') {
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+        const shouldReconnect = !isLoggedOut;
 
-      if (msg.key.fromMe) {
-        return;
-      }
+        connectionStatus = isLoggedOut ? 'Logged Out' : `Disconnected (${statusCode || 'unknown'})`;
+        qrCodeData = '';
+        lastDebugInfo = `Closed code: ${statusCode || 'unknown'}`;
+        console.log(`Connection closed (code: ${statusCode}). Reconnecting:`, shouldReconnect);
 
-      const remoteJid = msg.key.remoteJid;
-      if (!remoteJid || remoteJid.endsWith('@g.us') || remoteJid === 'status@broadcast') {
-        return;
-      }
-
-      const senderPhone = resolvePhoneFromMessage(msg);
-
-      const text =
-        msg.message.conversation ||
-        msg.message.extendedTextMessage?.text ||
-        msg.message.imageMessage?.caption ||
-        msg.message.buttonsResponseMessage?.selectedButtonId ||
-        msg.message.listResponseMessage?.singleSelectReply?.selectedRowId ||
-        '';
-
-      const originalText = text.trim();
-      const cleanText = originalText.toLowerCase();
-      lastIncomingInfo = `${senderPhone}: "${cleanText || '[non-text]'}"`;
-      console.log(`Incoming msg from ${senderPhone} (${remoteJid}): "${cleanText}"`);
-
-      if (!cleanText) return;
-
-      const now = Date.now();
-      const lastReply = userCooldown.get(remoteJid) || 0;
-      if (now - lastReply < 3000) {
-        console.log(`Cooldown active for ${remoteJid}`);
-        return;
-      }
-
-      const { generalRules, vipRules } = await getReplyRules();
-      let matchedReply = null;
-      let matchedSource = '';
-
-      // 1. VIP Numbers check
-      for (const vip of vipRules) {
-        const cleanVipPhone = cleanDigits(vip.phone);
-        const cleanVipKw = (vip.keyword || '').toString().trim().toLowerCase();
-        const vipMatchType = (vip.matchType || 'all').toString().trim().toLowerCase();
-
-        const phoneMatches =
-          cleanVipPhone &&
-          senderPhone &&
-          (senderPhone === cleanVipPhone ||
-            (senderPhone.length >= 10 && cleanVipPhone.length >= 10 && senderPhone.slice(-10) === cleanVipPhone.slice(-10)));
-
-        if (phoneMatches) {
-          if (vipMatchType === 'all' || cleanVipKw === '') {
-            matchedReply = vip.reply;
-            matchedSource = `VIP(all:${cleanVipPhone})`;
-            break;
-          } else if (vipMatchType === 'exact' && cleanText === cleanVipKw) {
-            matchedReply = vip.reply;
-            matchedSource = `VIP(exact:${cleanVipKw})`;
-            break;
-          } else if (vipMatchType === 'contains' && cleanText.includes(cleanVipKw)) {
-            matchedReply = vip.reply;
-            matchedSource = `VIP(contains:${cleanVipKw})`;
-            break;
-          }
+        if (shouldReconnect) {
+          const delay = statusCode === 515 ? 1500 : 4000;
+          scheduleReconnect(delay);
         }
+      } else if (connection === 'open') {
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        connectionStatus = 'Connected';
+        qrCodeData = '';
+        lastDebugInfo = 'WhatsApp Connected';
+        console.log('WhatsApp Bot Connected Successfully!');
+        await getReplyRules(true);
       }
+    });
 
-      // 2. General Sheet Keywords check
-      if (!matchedReply) {
-        for (const rule of generalRules) {
-          if (rule.matchType === 'exact') {
-            if (cleanText === rule.keyword) {
-              matchedReply = rule.reply;
-              matchedSource = `General(exact:${rule.keyword})`;
+    sock.ev.on('messages.upsert', async (m) => {
+      try {
+        lastActivityTime = new Date().toISOString();
+        if (!botEnabled) {
+          console.log('Bot is OFF, skipping message.');
+          return;
+        }
+
+        if (!m.messages || m.messages.length === 0) return;
+        const msg = m.messages[0];
+        if (!msg.message) return;
+
+        if (msg.key.fromMe) {
+          return;
+        }
+
+        const remoteJid = msg.key.remoteJid;
+        if (!remoteJid || remoteJid.endsWith('@g.us') || remoteJid === 'status@broadcast') {
+          return;
+        }
+
+        const senderPhone = resolvePhoneFromMessage(msg);
+
+        const text =
+          msg.message.conversation ||
+          msg.message.extendedTextMessage?.text ||
+          msg.message.imageMessage?.caption ||
+          msg.message.buttonsResponseMessage?.selectedButtonId ||
+          msg.message.listResponseMessage?.singleSelectReply?.selectedRowId ||
+          '';
+
+        const originalText = text.trim();
+        const cleanText = originalText.toLowerCase();
+        lastIncomingInfo = `${senderPhone}: "${cleanText || '[non-text]'}"`;
+        console.log(`Incoming msg from ${senderPhone} (${remoteJid}): "${cleanText}"`);
+
+        if (!cleanText) return;
+
+        const now = Date.now();
+        const lastReply = userCooldown.get(remoteJid) || 0;
+        if (now - lastReply < 3000) {
+          console.log(`Cooldown active for ${remoteJid}`);
+          return;
+        }
+
+        const { generalRules, vipRules } = await getReplyRules();
+        let matchedReply = null;
+        let matchedSource = '';
+
+        // 1. VIP Numbers check
+        for (const vip of vipRules) {
+          const cleanVipPhone = cleanDigits(vip.phone);
+          const cleanVipKw = (vip.keyword || '').toString().trim().toLowerCase();
+          const vipMatchType = (vip.matchType || 'all').toString().trim().toLowerCase();
+
+          const phoneMatches =
+            cleanVipPhone &&
+            senderPhone &&
+            (senderPhone === cleanVipPhone ||
+              (senderPhone.length >= 10 && cleanVipPhone.length >= 10 && senderPhone.slice(-10) === cleanVipPhone.slice(-10)));
+
+          if (phoneMatches) {
+            if (vipMatchType === 'all' || cleanVipKw === '') {
+              matchedReply = vip.reply;
+              matchedSource = `VIP(all:${cleanVipPhone})`;
+              break;
+            } else if (vipMatchType === 'exact' && cleanText === cleanVipKw) {
+              matchedReply = vip.reply;
+              matchedSource = `VIP(exact:${cleanVipKw})`;
+              break;
+            } else if (vipMatchType === 'contains' && cleanText.includes(cleanVipKw)) {
+              matchedReply = vip.reply;
+              matchedSource = `VIP(contains:${cleanVipKw})`;
               break;
             }
-          } else {
-            if (cleanText.includes(rule.keyword)) {
-              matchedReply = rule.reply;
-              matchedSource = `General(contains:${rule.keyword})`;
-              break;
+          }
+        }
+
+        // 2. General Sheet Keywords check
+        if (!matchedReply) {
+          for (const rule of generalRules) {
+            if (rule.matchType === 'exact') {
+              if (cleanText === rule.keyword) {
+                matchedReply = rule.reply;
+                matchedSource = `General(exact:${rule.keyword})`;
+                break;
+              }
+            } else {
+              if (cleanText.includes(rule.keyword)) {
+                matchedReply = rule.reply;
+                matchedSource = `General(contains:${rule.keyword})`;
+                break;
+              }
             }
           }
         }
-      }
 
-      // 3. Gemini AI Reply check
-      if (!matchedReply && aiEnabled && GEMINI_API_KEY) {
-        await sock.sendPresenceUpdate('composing', remoteJid);
-        const aiText = await generateGeminiReply(originalText);
-        if (aiText) {
-          matchedReply = aiText;
-          matchedSource = 'Gemini-AI';
+        // 3. Gemini AI Reply check
+        if (!matchedReply && aiEnabled && GEMINI_API_KEY) {
+          await sock.sendPresenceUpdate('composing', remoteJid);
+          const aiText = await generateGeminiReply(originalText);
+          if (aiText) {
+            matchedReply = aiText;
+            matchedSource = 'Gemini-AI';
+          }
         }
+
+        if (matchedReply) {
+          userCooldown.set(remoteJid, now);
+          lastDebugInfo = `Replied via ${matchedSource}`;
+          console.log(`Matched ${matchedSource} for ${remoteJid}. Sending reply...`);
+
+          await sock.sendPresenceUpdate('composing', remoteJid);
+          const randomDelay = Math.floor(Math.random() * 1200) + 1000;
+          await sleep(randomDelay);
+          await sock.sendPresenceUpdate('paused', remoteJid);
+
+          await sock.sendMessage(remoteJid, { text: matchedReply }, { quoted: msg });
+          console.log(`Successfully sent reply to ${remoteJid} via ${matchedSource}`);
+        } else {
+          console.log(`No rule or AI reply for text: "${cleanText}" from ${senderPhone}`);
+        }
+      } catch (err) {
+        lastDebugInfo = `Error: ${err.message}`;
+        console.error('Error processing message:', err);
       }
-
-      if (matchedReply) {
-        userCooldown.set(remoteJid, now);
-        lastDebugInfo = `Replied via ${matchedSource}`;
-        console.log(`Matched ${matchedSource} for ${remoteJid}. Sending reply...`);
-
-        await sock.sendPresenceUpdate('composing', remoteJid);
-        const randomDelay = Math.floor(Math.random() * 1200) + 1000;
-        await sleep(randomDelay);
-        await sock.sendPresenceUpdate('paused', remoteJid);
-
-        await sock.sendMessage(remoteJid, { text: matchedReply }, { quoted: msg });
-        console.log(`Successfully sent reply to ${remoteJid} via ${matchedSource}`);
-      } else {
-        console.log(`No rule or AI reply for text: "${cleanText}" from ${senderPhone}`);
-      }
-    } catch (err) {
-      lastDebugInfo = `Error: ${err.message}`;
-      console.error('Error processing message:', err);
-    }
-  });
+    });
+  } catch (err) {
+    lastDebugInfo = `Connect error: ${err.message}`;
+    console.error('Error in connectToWhatsApp:', err);
+    scheduleReconnect(5000);
+  } finally {
+    isConnecting = false;
+  }
 }
 
 app.get('/api/status', (req, res) => {
